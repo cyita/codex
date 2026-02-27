@@ -400,7 +400,7 @@ pub enum RolloutItem {
 
 ---
 
-## 四、Session 创建流程
+## 四、Session 调用链
 
 ### 4.1 完整调用链
 
@@ -1043,16 +1043,76 @@ ThreadManager::start_thread(config)                    // thread_manager.rs:252
 - 避免在恢复时立即更新 `updated_at` 时间戳（用户可能只是查看历史而不操作）
 - 确保初始上下文使用最新的配置（而非恢复时的旧配置）
 
-### 5.4 Fork vs Resume 对比
+### 5.4 Fork 完整流程
+
+```
+用户选择从第 N 条用户消息开始分叉
+  │
+  └─ ThreadManager::fork_thread(nth_user_message, config, path)
+       │                                                // thread_manager.rs:320
+       │
+       │  // 1. 加载并截取历史
+       ├─ history = RolloutRecorder::get_rollout_history(&path)
+       ├─ truncated = truncate_before_nth_user_message(history, nth_user_message)
+       │    └─ 统计用户消息数量，截取到第 N 条之前
+       │    └─ 返回 InitialHistory::Forked(items)
+       │
+       │  // 2. 创建新线程
+       └─ spawn_thread(config, InitialHistory::Forked(truncated), ...)
+            └─ Session::new(config, InitialHistory::Forked(rollout_items))
+                 │
+                 │  // 3. 创建新 rollout 文件
+                 ├─ conversation_id = ThreadId::default()  // 生成新 ID
+                 ├─ forked_from_id = 从历史中提取原 thread_id
+                 │
+                 ├─ RolloutRecorder::new(
+                 │    conversation_id,
+                 │    forked_from_id,  // 指向原 session
+                 │    ...
+                 │  )
+                 │    └─ 创建新文件: rollout-<timestamp>-<new_uuid>.jsonl
+                 │    └─ 写入 SessionMeta（含 forked_from_id）
+                 │
+                 │  // 4. 重建内存历史并立即写入初始上下文
+                 └─ record_initial_history(InitialHistory::Forked(rollout_items))
+                      │
+                      ├─ 重建 ContextManager (与 Resume 相同)
+                      │
+                      ├─ 【关键】立即构建并注入初始上下文
+                      │    initial_context = build_initial_context()
+                      │    record_into_history(initial_context)
+                      │    initial_context_seeded = true
+                      │
+                      └─ 将截取的旧历史逐条写入新 rollout 文件
+                           for item in rollout_items:
+                             persist_rollout_items([item])
+```
+
+### 5.5 Fork vs Resume 对比
 
 | 方面 | Resume | Fork |
 |------|--------|------|
-| **thread_id** | 复用原 ID | 新 ID |
+| **thread_id** | 复用原 ID | 新 ID（`ThreadId::default()`） |
 | **rollout 文件** | 追加到原文件 | 创建新文件（`forked_from_id` 指向原 thread_id） |
-| **历史截取** | 加载全部 | `truncate_before_nth_user_message` 截取 |
+| **历史截取** | 加载全部 | `truncate_before_nth_user_message` 截取前 N 条 |
 | **SessionMeta** | 不写入新的 | 写入新的（含 `forked_from_id`） |
 | **initial_context_seeded** | false（延迟） | true（立即写入） |
-| **rollout 内容** | 仅追加新 items | 先拷贝截取的旧 items，再追加新 items |
+| **rollout 内容** | 仅追加新 items | 先写入 SessionMeta，再拷贝截取的旧 items，再写入 initial_context |
+| **SessionConfigured 事件** | 含 `initial_messages`（UI 显示历史） | 不含 `initial_messages`（新 session） |
+| **持久化时机** | 恢复时不写入历史，仅重建内存 | Fork 时立即将旧历史 + 初始上下文写入新文件 |
+
+### 5.6 关键实现差异
+
+#### Resume 的特点
+- **只读旧文件**：以追加模式打开原 rollout 文件，不修改已有内容
+- **延迟初始化**：`initial_context_seeded = false`，等到用户发送第一条新消息时才写入 initial_context
+- **UI 展示历史**：`SessionConfigured` 事件包含 `initial_messages`，UI 可以显示对话历史
+
+#### Fork 的特点
+- **创建新文件**：生成新 thread_id 和新 rollout 文件路径
+- **立即初始化**：`initial_context_seeded = true`，立即写入 initial_context（因为是新 session，需要完整的起始状态）
+- **拷贝旧历史**：将截取后的旧历史逐条写入新文件（`persist_rollout_items` 循环）
+- **独立 session**：新 session 与原 session 完全独立，除了 `forked_from_id` 引用
 
 ---
 
